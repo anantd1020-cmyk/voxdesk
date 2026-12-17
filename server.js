@@ -1,11 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
 import { TwilioPhoneBridge, createTwilioWebhookServer } from "./twilio-phone-bridge.js";
 import { isDirectlyAddressed, SelfHostedMeetBot, validateMeetUrl } from "./meet-bot.js";
 import { cleanKnowledgeDocument, retrieveKnowledge } from "./knowledge-base.js";
 import { createVoxdeskMcpServer } from "./voxdesk-mcp.js";
+import { synthesizeSpeech } from "./speech-synthesis.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -26,9 +28,17 @@ import os from "node:os";
 const app = express();
 const server = createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws" });
+let secureWebSocketServer = null;
 
 const port = Number(process.env.PORT || 3000);
 const dataDir = path.resolve(process.env.DATA_DIR || "data");
+const localHttpsPort = Number(process.env.LOCAL_HTTPS_PORT || 3443);
+const localCertificatePort = Number(process.env.LOCAL_CERTIFICATE_PORT || 3001);
+const localCertificateDir = path.join(dataDir, "certs");
+const localServerPfxFile = path.join(localCertificateDir, "voxdesk-server.pfx");
+const localRootCertificateFile = path.join(localCertificateDir, "voxdesk-root.cer");
+let secureServer = null;
+let certificateDownloadServer = null;
 const campaignFile = path.join(dataDir, "campaign.json");
 const agentsFile = path.join(dataDir, "agents.json");
 const agentVersionsFile = path.join(dataDir, "agent-versions.json");
@@ -93,15 +103,15 @@ const phoneBridge = new TwilioPhoneBridge({
     if (!response.ok) throw new Error(result.error || `Agent response failed (HTTP ${response.status}).`);
     return { answer: result.answer, hangup: isStopRequest(transcript) };
   },
-  synthesize: async (text, language) => {
-    const response = await fetch(`${speechUrl}/synthesize?language=${language === "hi-IN" ? "hi" : "en"}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, rate: 1 }),
-      signal: AbortSignal.timeout(120000)
+  synthesize: async (text, language, voice) => {
+    return synthesizeSpeech({
+      text,
+      language: language === "hi-IN" ? "hi" : "en",
+      rate: 1,
+      voice,
+      speechUrl,
+      onFallback: (error) => console.warn(`Shraddha phone voice was slow or unavailable; using Piper instead: ${error.message}`)
     });
-    if (!response.ok) throw new Error(`Local speech synthesis failed (HTTP ${response.status}).`);
-    return Buffer.from(await response.arrayBuffer());
   },
   onEnded: async (call) => {
     await updateJson(sessionsFile, [], async (sessions) => ({
@@ -149,15 +159,15 @@ const meetBot = new SelfHostedMeetBot({
     if (!response.ok) throw new Error(result.error || `Agent response failed (HTTP ${response.status}).`);
     return { answer: result.answer, hangup: isStopRequest(transcript) };
   },
-  synthesize: async (text, language) => {
-    const response = await fetch(`${speechUrl}/synthesize?language=${language === "hi-IN" ? "hi" : "en"}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, rate: 1 }),
-      signal: AbortSignal.timeout(120000)
+  synthesize: async (text, language, voice) => {
+    return synthesizeSpeech({
+      text,
+      language: language === "hi-IN" ? "hi" : "en",
+      rate: 1,
+      voice,
+      speechUrl,
+      onFallback: (error) => console.warn(`Shraddha Meet voice was slow or unavailable; using Piper instead: ${error.message}`)
     });
-    if (!response.ok) throw new Error(`Local speech synthesis failed (HTTP ${response.status}).`);
-    return Buffer.from(await response.arrayBuffer());
   },
   onEnded: async (call) => {
     await updateJson(sessionsFile, [], async (sessions) => ({
@@ -179,6 +189,44 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.resolve("public")));
 
 await mkdir(dataDir, { recursive: true });
+
+if (existsSync(localServerPfxFile) && existsSync(localRootCertificateFile) && process.env.LOCAL_HTTPS_PFX_PASSWORD) {
+  try {
+    secureServer = createHttpsServer({
+      pfx: await readFile(localServerPfxFile),
+      passphrase: process.env.LOCAL_HTTPS_PFX_PASSWORD
+    }, app);
+    secureWebSocketServer = new WebSocketServer({ server: secureServer, path: "/ws" });
+    certificateDownloadServer = createServer(async (req, res) => {
+      if (req.method !== "GET" || req.url !== "/voxdesk-root.cer") {
+        res.writeHead(404);
+        res.end("Not found.");
+        return;
+      }
+      try {
+        const certificate = await readFile(localRootCertificateFile);
+        res.writeHead(200, {
+          "content-type": "application/pkix-cert",
+          "content-length": certificate.length,
+          "content-disposition": 'attachment; filename="voxdesk-root.cer"',
+          "cache-control": "no-store"
+        });
+        res.end(certificate);
+      } catch (error) {
+        console.error(`Could not read the local HTTPS root certificate: ${error.message}`);
+        res.writeHead(500);
+        res.end("The VoxDesk local certificate is unavailable.");
+      }
+    });
+  } catch (error) {
+    secureServer = null;
+    secureWebSocketServer = null;
+    certificateDownloadServer = null;
+    console.error(`Could not initialize local HTTPS: ${error.message}`);
+  }
+} else {
+  console.warn("Local HTTPS is not configured. Run scripts/setup-local-https.ps1 and restart VoxDesk to enable phone microphone access.");
+}
 
 if (speechEnabled && !process.env.LOCAL_SPEECH_URL) {
   const projectPython = path.join(process.cwd(), ".venv", "Scripts", "python.exe");
@@ -930,12 +978,18 @@ app.get("/api/speech/status", async (_req, res) => {
     res.json({
       transcriptionAvailable: Boolean(status.transcriptionAvailable),
       synthesisAvailable: Boolean(status.synthesisAvailable),
+      voiceCloneConfigured: Boolean(status.voiceCloneConfigured),
+      voiceCloneDependencyAvailable: Boolean(status.voiceCloneDependencyAvailable),
+      voiceCloneReady: Boolean(status.voiceCloneReady),
       state: status.state || (response.ok ? "ready" : speechWorkerState)
     });
   } catch {
     res.json({
       transcriptionAvailable: false,
       synthesisAvailable: false,
+      voiceCloneConfigured: false,
+      voiceCloneDependencyAvailable: false,
+      voiceCloneReady: false,
       state: speechWorkerState
     });
   }
@@ -990,22 +1044,23 @@ app.post("/api/speech/synthesize", async (req, res) => {
   if (!["en", "hi"].includes(language)) return res.status(400).json({ error: "Speech synthesis supports English and Hindi." });
   if (!Number.isFinite(rate) || rate < 0.75 || rate > 1.25) return res.status(400).json({ error: "Speech rate must be between 0.75 and 1.25." });
   try {
-    const response = await fetch(`${speechUrl}/synthesize?language=${language}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, rate }),
-      signal: AbortSignal.timeout(120000)
+    let usedFallback = false;
+    const audio = await synthesizeSpeech({
+      text,
+      language,
+      rate,
+      voice: String(req.body.voice || ""),
+      speechUrl,
+      onFallback: (error) => {
+        usedFallback = true;
+        console.warn(`Shraddha preview voice was slow or unavailable; using Piper instead: ${error.message}`);
+      }
     });
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      return res.status(response.status === 503 ? 503 : 502).json({
-        error: result.error || `Local voice synthesis failed (HTTP ${response.status}).`
-      });
-    }
-    res.type("audio/wav").send(Buffer.from(await response.arrayBuffer()));
+    if (usedFallback) res.set("x-voxdesk-voice-fallback", "piper");
+    res.type("audio/wav").send(audio);
   } catch (error) {
-    console.error(`Local voice synthesis request failed: ${error.message}`);
-    res.status(503).json({ error: "Local voice synthesis is still starting or unavailable." });
+    console.error(`Voice synthesis request failed: ${error.message}`);
+    res.status(503).json({ error: error.message || "Voice synthesis is unavailable." });
   }
 });
 
@@ -2052,7 +2107,7 @@ async function askOllama(campaign, message, history = [], memoryContext = "", kn
           `Reply in ${campaign.language === "en-US" ? "natural English" : "natural, respectful Hindi in Devanagari script, not Romanized Hindi or Urdu script. Use feminine first-person verb forms because the speaking voice is female (for example, 'मैं बता सकती हूँ')"}. Keep it to 1-3 short sentences. Latest caller message: ${message}\nAssistant:`,
         options: { temperature: 0.2, top_p: 0.85 }
       }),
-      signal: AbortSignal.timeout(120000)
+      signal: AbortSignal.timeout(30000)
     });
     if (!response.ok) {
       console.warn(`Ollama returned HTTP ${response.status}; using built-in agent replies.`);
@@ -2119,7 +2174,7 @@ async function askOllamaWithMcp(campaign, message, history, memoryContext, knowl
           stream: false,
           options: { temperature: 0.2 }
         }),
-        signal: AbortSignal.timeout(120000)
+        signal: AbortSignal.timeout(30000)
       });
       if (!response.ok) {
         return { answer: null, notice: `Ollama MCP chat returned HTTP ${response.status}.` };
@@ -2771,7 +2826,7 @@ function roomFor(roomId) {
   return rooms.get(roomId);
 }
 
-wss.on("connection", (socket, req) => {
+const handleRoomConnection = (socket, req) => {
   const url = new URL(req.url, "http://localhost");
   const roomId = url.searchParams.get("room") || "main";
   socket.roomId = roomId;
@@ -2803,7 +2858,10 @@ wss.on("connection", (socket, req) => {
     }
     if (room.size === 0) rooms.delete(roomId);
   });
-});
+};
+
+wss.on("connection", handleRoomConnection);
+secureWebSocketServer?.on("connection", handleRoomConnection);
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`AI Call Agent running at http://localhost:${port}`);
@@ -2839,9 +2897,20 @@ server.listen(port, "0.0.0.0", () => {
   }
 });
 
+if (secureServer) {
+  secureServer.on("error", (error) => console.error(`Local HTTPS listener failed: ${error.message}`));
+  secureServer.listen(localHttpsPort, "0.0.0.0", () => {
+    console.log(`Local HTTPS available on port ${localHttpsPort}.`);
+  });
+  certificateDownloadServer.on("error", (error) => console.error(`Local certificate download listener failed: ${error.message}`));
+  certificateDownloadServer.listen(localCertificatePort, "0.0.0.0", () => {
+    console.log(`Local certificate download available on port ${localCertificatePort}.`);
+  });
+}
+
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
-    const closeListener = (listener) => listener.listening
+    const closeListener = (listener) => listener?.listening
       ? new Promise((resolve, reject) => {
           listener.close((error) => error ? reject(error) : resolve());
         })
@@ -2850,7 +2919,9 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
       phoneBridge.close(),
       meetBot.stop(),
       closeListener(twilioWebhook.server),
-      closeListener(voxdeskMcp.server)
+      closeListener(voxdeskMcp.server),
+      closeListener(secureServer),
+      closeListener(certificateDownloadServer)
     ])
       .catch((error) => console.error(`Voice integration shutdown failed: ${error.message}`))
       .finally(() => {

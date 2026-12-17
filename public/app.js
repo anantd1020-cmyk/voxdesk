@@ -7,6 +7,9 @@ let recognition = null;
 let recorder = null;
 let recorderStream = null;
 let recorderChunks = [];
+let previewRecorder = null;
+let previewRecorderStream = null;
+let previewRecorderChunks = [];
 let callRecorder = null;
 let callRecordingChunks = [];
 let callRecordingContext = null;
@@ -18,6 +21,7 @@ let roomSocket = null;
 let peerConnection = null;
 let localStream = null;
 let roomId = null;
+let pendingIceCandidates = [];
 let guestJoinStarted = false;
 let speechPlaybackActive = false;
 let speechPlaybackGeneration = 0;
@@ -515,13 +519,17 @@ function speak(text, language = $("language").value, voiceLabel = $("agentVoice"
   fetch("/api/speech/synthesize", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text, language, rate: speechRate })
+    body: JSON.stringify({ text, language, rate: speechRate, voice: voiceLabel })
   }).then(async (response) => {
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       throw new Error(body.error || "Local voice synthesis is unavailable.");
     }
     if (generation !== speechPlaybackGeneration) return;
+    if (response.headers.get("x-voxdesk-voice-fallback") === "piper") {
+      $("saveMessage").textContent = "Shraddha voice was slow on this computer; played the faster local voice instead.";
+      displayError("Shraddha voice was slow on this computer; played the faster local voice instead.", "dialMessage");
+    }
     const audio = new Audio(URL.createObjectURL(await response.blob()));
     if (callRecordingContext && callRecordingDestination) {
       try {
@@ -655,7 +663,6 @@ async function handleCallerMessage(message) {
   }
   await askAgent(message);
   $("callState").textContent = "Connected";
-  await refreshWorkspace();
 }
 
 async function createSession(
@@ -670,7 +677,6 @@ async function createSession(
     body: JSON.stringify({ agentId: agent.id, participantKey, recordingConsent })
   });
   sessionId = session.id;
-  await refreshWorkspace();
   return session;
 }
 
@@ -770,9 +776,19 @@ async function createPeer() {
     }
   };
   peerConnection.onconnectionstatechange = () => {
-    if (peerConnection.connectionState === "failed") displayError("The live audio link failed. Try again on the same network.", "dialMessage");
+    if (peerConnection.connectionState === "connected") $("callState").textContent = "Connected";
+    if (peerConnection.connectionState === "failed") {
+      $("callState").textContent = "Connection failed";
+      displayError("The live audio link could not connect. Try both devices on the same Wi-Fi network.", "dialMessage");
+    }
   };
   return peerConnection;
+}
+
+async function applyPendingIceCandidates() {
+  if (!peerConnection?.remoteDescription || !pendingIceCandidates.length) return;
+  const candidates = pendingIceCandidates.splice(0);
+  await Promise.all(candidates.map((candidate) => peerConnection.addIceCandidate(candidate)));
 }
 
 async function connectRoom(id) {
@@ -798,6 +814,7 @@ async function connectRoom(id) {
       if (message.type === "offer") {
         await createPeer();
         await peerConnection.setRemoteDescription(message.offer);
+        await applyPendingIceCandidates();
         const answer = await peerConnection.createAnswer();
         await peerConnection.setLocalDescription(answer);
         roomSocket.send(JSON.stringify({ type: "answer", answer }));
@@ -808,9 +825,13 @@ async function connectRoom(id) {
       }
       if (message.type === "answer" && peerConnection) {
         await peerConnection.setRemoteDescription(message.answer);
+        await applyPendingIceCandidates();
         $("callState").textContent = "Connected";
       }
-      if (message.type === "ice" && peerConnection) await peerConnection.addIceCandidate(message.candidate);
+      if (message.type === "ice" && message.candidate) {
+        if (peerConnection?.remoteDescription) await peerConnection.addIceCandidate(message.candidate);
+        else pendingIceCandidates.push(message.candidate);
+      }
     } catch (error) {
       displayError(`Call connection error: ${error.message}`, "dialMessage");
     }
@@ -824,20 +845,28 @@ async function connectRoom(id) {
 
 async function startBrowserCall() {
   if (!selectedAgent) throw new Error("Select an agent first.");
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Your browser blocks microphone access on this address. Open VoxDesk at http://localhost:3000 on this computer; joining from another device requires HTTPS.");
+  }
   try {
     localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    await createSession(selectedAgent, $("callLearnerKey").value.trim(), $("recordingConsent").checked);
+    if ($("recordingConsent").checked) await startCallRecording(localStream);
   } catch (error) {
-    throw new Error(`Host microphone permission is required for live audio: ${error.message}`);
+    if (callRecorder) await finishCallRecording(null);
+    localStream?.getTracks().forEach((track) => track.stop());
+    localStream = null;
+    throw new Error(`Could not start the browser call: ${error.message}`);
   }
-  await createSession(selectedAgent, $("callLearnerKey").value.trim(), $("recordingConsent").checked);
-  if ($("recordingConsent").checked) await startCallRecording(localStream);
   roomId = crypto.randomUUID().slice(0, 8);
-  let url = `${location.origin}${location.pathname}?room=${roomId}&role=guest&agent=${encodeURIComponent(selectedAgent.id)}`;
-  if (location.hostname === "localhost" || location.hostname === "127.0.0.1") {
-    const network = await request("/api/network");
-    if (network.addresses?.length) url = `http://${network.addresses[0]}:${network.port}${location.pathname}?room=${roomId}&role=guest&agent=${encodeURIComponent(selectedAgent.id)}`;
-  }
-  $("roomLink").value = url;
+  const guestUrl = new URL(location.pathname, location.origin);
+  guestUrl.searchParams.set("room", roomId);
+  guestUrl.searchParams.set("role", "guest");
+  guestUrl.searchParams.set("agent", selectedAgent.id);
+  $("roomLink").value = guestUrl.toString();
+  $("dialMessage").textContent = location.hostname === "localhost" || location.hostname === "127.0.0.1"
+    ? "Open this guest link in another tab on this computer. Joining from another device requires HTTPS for microphone access."
+    : "";
   $("roomLinkWrap").hidden = false;
   $("transcript").innerHTML = "";
   await connectRoom(roomId);
@@ -848,7 +877,6 @@ async function startBrowserCall() {
 
 async function startSoloCall() {
   if (!selectedAgent) throw new Error("Select an agent first.");
-  recognition = setupRecognition();
   if ($("recordingConsent").checked) await startCallRecording();
   try {
     await createSession(selectedAgent, $("callLearnerKey").value.trim(), $("recordingConsent").checked);
@@ -863,8 +891,8 @@ async function startSoloCall() {
   const opening = selectedAgent.opening;
   addBubble(opening, "agent");
   speak(opening, selectedAgent.language, selectedAgent.voice);
-  $("micButton").textContent = recognition ? "🎙 Listening" : "🎙 Browser speech unavailable";
-  if (!recognition) $("callState").textContent = "Use Record voice message to speak";
+  $("micButton").textContent = "🎙 Record voice message";
+  $("callState").textContent = "Use the microphone to speak";
 }
 
 async function endCall() {
@@ -887,6 +915,7 @@ async function endCall() {
   recorderStream = null;
   roomSocket?.close();
   roomSocket = null;
+  pendingIceCandidates = [];
   if (peerConnection) {
     peerConnection.close();
     peerConnection = null;
@@ -899,7 +928,7 @@ async function endCall() {
   $("liveDot").classList.remove("on");
   $("callState").textContent = "Session ended";
   $("endCall").hidden = true;
-  $("micButton").textContent = "🎙 Start listening";
+  $("micButton").textContent = "🎙 Record voice message";
   if (sessionId) {
     await request(`/api/sessions/${encodeURIComponent(sessionId)}/complete`, { method: "POST" });
     sessionId = null;
@@ -1209,6 +1238,7 @@ function setupBuilder() {
     }
     const send = event.submitter;
     if (send) send.disabled = true;
+    $("saveMessage").textContent = "Thinking…";
     const bubble = document.createElement("div");
     bubble.className = "bubble user";
     bubble.textContent = message;
@@ -1229,14 +1259,13 @@ function setupBuilder() {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ message, agentId: $("agentId").value, sessionId: previewSessionId })
       });
-      if (response.notice) $("saveMessage").textContent = response.notice;
+      $("saveMessage").textContent = response.notice || "";
       const reply = document.createElement("div");
       reply.className = "bubble agent";
       reply.textContent = response.answer;
       $("previewTranscript").appendChild(reply);
       $("previewTranscript").scrollTop = $("previewTranscript").scrollHeight;
       speak(response.answer, agent.language, agent.voice);
-      await refreshWorkspace();
     } catch (error) {
       const reply = document.createElement("div");
       reply.className = "bubble agent error-bubble";
@@ -1244,6 +1273,74 @@ function setupBuilder() {
       $("previewTranscript").appendChild(reply);
     } finally {
       if (send) send.disabled = false;
+    }
+  });
+  $("previewRecordVoice").addEventListener("click", async () => {
+    const button = $("previewRecordVoice");
+    if (previewRecorder?.state === "recording") {
+      button.disabled = true;
+      button.textContent = "…";
+      previewRecorder.stop();
+      return;
+    }
+    if (!transcriptionAvailable) {
+      $("saveMessage").textContent = "Local voice recognition is still loading. Try again shortly or type your message.";
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      $("saveMessage").textContent = "Voice recording requires Chrome or Edge over localhost/HTTPS.";
+      return;
+    }
+    try {
+      previewRecorderStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const options = {};
+      if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) options.mimeType = "audio/webm;codecs=opus";
+      else if (MediaRecorder.isTypeSupported("audio/mp4")) options.mimeType = "audio/mp4";
+      previewRecorder = new MediaRecorder(previewRecorderStream, options);
+      previewRecorderChunks = [];
+      previewRecorder.ondataavailable = (event) => {
+        if (event.data.size) previewRecorderChunks.push(event.data);
+      };
+      previewRecorder.onerror = (event) => {
+        $("saveMessage").textContent = `Recording failed: ${event.error?.message || "unknown error"}`;
+      };
+      previewRecorder.onstop = async () => {
+        const recording = new Blob(previewRecorderChunks, { type: previewRecorder.mimeType || "audio/webm" });
+        previewRecorderStream?.getTracks().forEach((track) => track.stop());
+        previewRecorderStream = null;
+        previewRecorder = null;
+        previewRecorderChunks = [];
+        try {
+          if (!recording.size) throw new Error("No audio was recorded. Try again.");
+          const transcriptionLanguage = $("agentTranscriptionLanguage").value;
+          const language = transcriptionLanguage === "default"
+            ? $("agentLanguage").value
+            : transcriptionLanguage;
+          const result = await request(`/api/transcribe?language=${encodeURIComponent(language)}`, {
+            method: "POST",
+            headers: { "content-type": recording.type.split(";")[0] },
+            body: recording
+          });
+          $("previewMessage").value = result.text;
+          $("saveMessage").textContent = "Voice recognized; sending your message.";
+          $("previewForm").requestSubmit();
+        } catch (error) {
+          $("saveMessage").textContent = error.message;
+        } finally {
+          button.disabled = false;
+          button.textContent = "🎙";
+        }
+      };
+      previewRecorder.start();
+      button.textContent = "■";
+      $("saveMessage").textContent = "Recording… select stop when you finish speaking.";
+    } catch (error) {
+      previewRecorderStream?.getTracks().forEach((track) => track.stop());
+      previewRecorderStream = null;
+      previewRecorder = null;
+      button.disabled = false;
+      button.textContent = "🎙";
+      $("saveMessage").textContent = `Could not access your microphone: ${error.message}`;
     }
   });
   $("previewOpening").addEventListener("click", () => {
@@ -1375,17 +1472,10 @@ function setupCallControls() {
     }
     finally { $("startRoom").disabled = false; }
   });
-  $("micButton").addEventListener("click", () => {
-    if (!recognition) recognition = setupRecognition();
-    if (!recognition) return;
-    speechRecognitionError = null;
-    try { recognition.start(); $("callState").textContent = "Listening"; }
-    catch (error) { displayError(`Microphone could not start: ${error.message}`, "dialMessage"); }
-  });
-  $("recordVoice").addEventListener("click", async () => {
+  $("micButton").addEventListener("click", async () => {
     if (recorder?.state === "recording") {
-      $("recordVoice").disabled = true;
-      $("recordVoice").textContent = "Transcribing…";
+      $("micButton").disabled = true;
+      $("micButton").textContent = "Transcribing…";
       recorder.stop();
       return;
     }
@@ -1418,32 +1508,35 @@ function setupCallControls() {
         recorderChunks = [];
         try {
           if (!recording.size) throw new Error("No audio was recorded. Try again.");
+          $("callState").textContent = "Transcribing locally…";
           const transcriptionLanguage = selectedAgent?.transcriptionLanguage || "default";
-          const languageQuery = transcriptionLanguage === "default"
-            ? ""
-            : `?language=${encodeURIComponent(transcriptionLanguage)}`;
-          const result = await request(`/api/transcribe${languageQuery}`, {
+          const language = transcriptionLanguage === "default"
+            ? selectedAgent?.language || "en-US"
+            : transcriptionLanguage;
+          const result = await request(`/api/transcribe?language=${encodeURIComponent(language)}`, {
             method: "POST",
             headers: { "content-type": recording.type.split(";")[0] },
             body: recording
           });
+          $("callState").textContent = "Thinking…";
           await handleCallerMessage(result.text);
         } catch (error) {
           displayError(error.message, "dialMessage");
         } finally {
-          $("recordVoice").disabled = false;
-          $("recordVoice").textContent = "🎙 Record voice message";
+          $("micButton").disabled = false;
+          $("micButton").textContent = "🎙 Record voice message";
         }
       };
       recorder.start();
-      $("recordVoice").textContent = "■ Stop & send";
+      $("micButton").textContent = "■ Stop & send";
+      $("callState").textContent = "Listening locally…";
       displayError("Recording… Click Stop & send when you've finished speaking.", "dialMessage");
     } catch (error) {
       recorderStream?.getTracks().forEach((track) => track.stop());
       recorderStream = null;
       recorder = null;
-      $("recordVoice").disabled = false;
-      $("recordVoice").textContent = "🎙 Record voice message";
+      $("micButton").disabled = false;
+      $("micButton").textContent = "🎙 Record voice message";
       displayError(`Could not access your microphone: ${error.message}`, "dialMessage");
     }
   });
@@ -1467,7 +1560,6 @@ function setupCallControls() {
       }
       await askAgent(text, { broadcastUser: false });
       $("callState").textContent = "Connected";
-      await refreshWorkspace();
     } catch (error) {
       $("dialMessage").textContent = error.message;
     }
@@ -1545,6 +1637,7 @@ async function setupGuest() {
   document.body.classList.add("guest-mode");
   $("startDemo").hidden = true;
   $("joinCall").hidden = false;
+  $("micButton").hidden = true;
   $("callState").textContent = "Allow microphone to join";
   $("joinCall").addEventListener("click", async () => {
     const room = params.get("room");
@@ -1555,7 +1648,9 @@ async function setupGuest() {
     $("joinCall").disabled = true;
     $("joinCall").textContent = "Connecting…";
     try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error("Microphone calling requires Chrome or Edge over HTTPS or localhost.");
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error("This link does not allow microphone access over HTTP. Open the link on the same computer using localhost, or use an HTTPS address for another device.");
+      }
       localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       await connectRoom(room);
       await createPeer();
@@ -1565,12 +1660,15 @@ async function setupGuest() {
       $("callState").textContent = "Connected";
       $("liveDot").classList.add("on");
       $("joinCall").hidden = true;
-      $("micButton").hidden = true;
+      $("micButton").hidden = false;
       $("endCall").hidden = false;
-      recognition = setupRecognition();
-      recognition?.start();
-      $("micButton").textContent = "🎙 Listening";
+      $("micButton").textContent = "🎙 Record voice message";
+      $("callState").textContent = "Connected — record a message or type below";
+      $("dialMessage").textContent = transcriptionAvailable
+        ? "Your recorded message is transcribed locally with Whisper."
+        : "Local speech recognition is unavailable. You can still type messages.";
     } catch (error) {
+      if (localStream || roomSocket || peerConnection) await endCall();
       $("joinCall").disabled = false;
       $("joinCall").textContent = "Allow microphone & join";
       $("dialMessage").textContent = error.message;
@@ -1904,12 +2002,16 @@ async function refreshProviderStatus() {
   ]);
   transcriptionAvailable = speechStatus.transcriptionAvailable;
   $("speechHelp").textContent = transcriptionAvailable
-    ? "Voice messages are transcribed locally with Whisper. Audio stays on this computer; first setup downloads the small speech model."
+    ? "Voice messages are transcribed locally with Whisper. Audio stays on this computer; the compact base model is used for faster recognition."
     : "Local Whisper is starting or unavailable. Recorded audio stays on this computer; typed messages still work.";
   $("localSpeechStatus").textContent = speechStatus.synthesisAvailable
-    ? transcriptionAvailable
-      ? "Whisper is ready; female English/Hindi voices run locally and download on first use."
-      : "Female English/Hindi voices are ready; Whisper is still loading its local model."
+    ? speechStatus.voiceCloneConfigured
+      ? speechStatus.voiceCloneDependencyAvailable
+        ? `Shraddha reference audio is local; ${speechStatus.voiceCloneReady ? "the clone model is loaded." : "the multilingual clone model loads on first use."}`
+        : "Shraddha reference audio is local. Install requirements-voice-clone.txt in .venv to enable it."
+      : transcriptionAvailable
+        ? "Whisper is ready; English/Hindi Piper voices run locally and download on first use."
+        : "Local Piper voices are ready; Whisper is still loading its local model."
     : "Local speech service is starting or unavailable.";
   $("localAiStatus").textContent = aiStatus.available
     ? `Ollama ready · ${aiStatus.model}`

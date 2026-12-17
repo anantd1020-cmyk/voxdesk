@@ -675,6 +675,13 @@ test("agent CRUD, chat, session history, publishing, and analytics", async () =>
   assert.equal(transcription.response.status, 200);
   assert.equal(transcription.body.text, "The caller said hello.");
   assert.equal(receivedTranscription, true);
+  const autoLanguageTranscription = await jsonRequest("/api/transcribe", {
+    method: "POST",
+    headers: { "content-type": "audio/wav" },
+    body: Buffer.from("test audio")
+  });
+  assert.equal(autoLanguageTranscription.response.status, 200);
+  assert.equal(autoLanguageTranscription.body.text, "The caller said hello.");
   const speech = await fetch(`${baseUrl}/api/speech/synthesize`, {
     method: "POST",
     headers: { "content-type": "application/json" },

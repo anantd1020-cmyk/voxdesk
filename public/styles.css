@@ -409,7 +409,7 @@ html[data-theme="dark"] .bar-track { background: #2a3445; }
 .guest-mode .main { max-width: 850px; margin: auto; }
 .guest-mode #callView { display: block; padding: 24px; }
 .guest-mode #callView .page-heading { margin-bottom: 17px; }
-.guest-mode .campaign-panel, .guest-mode #startRoom, .guest-mode #micButton, .guest-mode #speakOpening { display: none !important; }
+.guest-mode .campaign-panel, .guest-mode #startRoom, .guest-mode #speakOpening { display: none !important; }
 .guest-mode .grid { grid-template-columns: 1fr; }
 .guest-mode .main-panel { min-height: 480px; display: flex; flex-direction: column; justify-content: center; }
 @media (max-width: 1050px) {
