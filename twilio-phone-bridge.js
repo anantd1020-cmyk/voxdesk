@@ -379,7 +379,7 @@ export class TwilioPhoneBridge {
     call.speechFrames = [];
     call.speechActive = false;
     try {
-      const audio = wavToMuLaw(await this.synthesize(text, call.agent.language));
+      const audio = wavToMuLaw(await this.synthesize(text, call.agent.language, call.agent.voice));
       for (let offset = 0; offset < audio.length; offset += AUDIO_FRAME_BYTES) {
         if (!openSocket(call.socket) || call.ending) break;
         const frame = Buffer.alloc(AUDIO_FRAME_BYTES, 0xff);

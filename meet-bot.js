@@ -290,7 +290,7 @@ export class SelfHostedMeetBot {
 
   async speak(call, text) {
     if (this.active !== call || call.page.isClosed()) return;
-    const wav = await this.synthesize(text, call.agent.language);
+    const wav = await this.synthesize(text, call.agent.language, call.agent.voice);
     await call.page.evaluate(async (encodedWav) => {
       if (!window.__voxdeskMeetAudio) throw new Error("Meet audio bridge is not ready.");
       return window.__voxdeskMeetAudio.speak(encodedWav);

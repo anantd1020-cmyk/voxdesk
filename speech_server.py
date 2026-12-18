@@ -1,4 +1,5 @@
 import io
+import importlib.util
 import json
 import os
 import sys
@@ -20,7 +21,9 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("SPEECH_PORT", "3104"))
 DATA_DIR = Path(os.environ.get("SPEECH_DATA_DIR", "data/speech")).resolve()
 VOICE_DIR = DATA_DIR / "voices"
-MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
+SHRADDHA_REFERENCE = VOICE_DIR / "shraddha.mp3"
+SHRADDHA_REFERENCE_WAV = VOICE_DIR / "shraddha-prompt.wav"
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "base")
 VOICE_FILES = {
     "en": "en_US-amy-medium",
     "hi": "hi_IN-priyamvada-medium",
@@ -33,11 +36,14 @@ BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 model_lock = threading.Lock()
 voice_lock = threading.Lock()
+voice_clone_lock = threading.Lock()
 voice_cache = {}
+voice_clone_model = None
 whisper = None
 model_state = "starting"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("HF_HOME", str(DATA_DIR / "model-cache"))
 
 
 def log(message):
@@ -53,7 +59,7 @@ def load_whisper():
             device="cpu",
             compute_type="int8",
             download_root=str(DATA_DIR / "whisper"),
-            cpu_threads=int(os.environ.get("WHISPER_CPU_THREADS", "4")),
+            cpu_threads=int(os.environ.get("WHISPER_CPU_THREADS", "2")),
         )
         model_state = "ready"
         log(f"[local speech] Whisper {MODEL_NAME} is ready.")
@@ -99,6 +105,71 @@ def load_voice(language):
         return voice
 
 
+def load_voice_clone():
+    global voice_clone_model
+    reference = prepare_voice_clone_reference()
+    with voice_clone_lock:
+        if voice_clone_model is not None:
+            return voice_clone_model
+        if not SHRADDHA_REFERENCE.is_file():
+            raise RuntimeError("The local Shraddha reference audio is missing from data/speech/voices.")
+        try:
+            import torch
+            from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+        except ImportError as error:
+            raise RuntimeError(
+                "Local voice-clone dependencies are missing. Install requirements-voice-clone.txt in .venv."
+            ) from error
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cpu":
+            torch.set_num_threads(int(os.environ.get("VOICE_CLONE_CPU_THREADS", "2")))
+        voice_clone_model = ChatterboxMultilingualTTS.from_pretrained(device=device)
+        voice_clone_model.prepare_conditionals(str(reference))
+        log(f"[local speech] Chatterbox multilingual clone model loaded on {device}.")
+        return voice_clone_model
+
+
+def prepare_voice_clone_reference():
+    with voice_clone_lock:
+        if not SHRADDHA_REFERENCE.is_file():
+            raise RuntimeError("The local Shraddha reference audio is missing from data/speech/voices.")
+        if SHRADDHA_REFERENCE_WAV.exists() and SHRADDHA_REFERENCE_WAV.stat().st_mtime >= SHRADDHA_REFERENCE.stat().st_mtime:
+            return SHRADDHA_REFERENCE_WAV
+        samples = decode_audio(str(SHRADDHA_REFERENCE))
+        samples = samples[:16000 * 10]
+        pcm = (numpy.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
+        temporary_path = SHRADDHA_REFERENCE_WAV.with_suffix(".wav.tmp")
+        with wave.open(str(temporary_path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(16000)
+            wav_file.writeframes(pcm.tobytes())
+        temporary_path.replace(SHRADDHA_REFERENCE_WAV)
+        return SHRADDHA_REFERENCE_WAV
+
+
+def synthesize_voice_clone(text, language, rate):
+    model = load_voice_clone()
+    with voice_clone_lock:
+        generated = model.generate(
+            text,
+            language_id=language,
+        )
+        samples = generated.squeeze().detach().cpu().numpy()
+        if rate != 1:
+            import librosa
+            samples = librosa.effects.time_stretch(samples, rate=rate)
+        pcm = (numpy.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
+        output = io.BytesIO()
+        with wave.open(output, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(model.sr)
+            wav_file.writeframes(pcm.tobytes())
+        return output.getvalue()
+
+
 def decode_audio(audio_path):
     with av.open(audio_path, mode="r") as container:
         if not container.streams.audio:
@@ -126,6 +197,9 @@ class SpeechHandler(BaseHTTPRequestHandler):
             "state": model_state,
             "transcriptionAvailable": whisper is not None,
             "synthesisAvailable": True,
+            "voiceCloneConfigured": SHRADDHA_REFERENCE.is_file(),
+            "voiceCloneDependencyAvailable": importlib.util.find_spec("chatterbox") is not None,
+            "voiceCloneReady": voice_clone_model is not None,
             "whisperModel": MODEL_NAME,
             "voices": list(VOICE_FILES.values()),
         })
@@ -150,7 +224,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         if whisper is None:
             send_json(self, 503, {"error": "Local Whisper is still loading. Wait a moment and try again."})
             return
-        if language not in ("en", "hi"):
+        if language not in ("", "en", "hi"):
             send_json(self, 400, {"error": "Voice recognition supports English and Hindi."})
             return
         audio_type = self.headers.get("Content-Type", "").split(";", 1)[0].lower()
@@ -178,18 +252,20 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 temporary_path = audio_file.name
             audio_data = decode_audio(temporary_path)
             with model_lock:
-                segments, _ = whisper.transcribe(
+                segments, info = whisper.transcribe(
                     audio_data,
-                    language=language,
-                    beam_size=3,
+                    language=language or None,
+                    beam_size=1,
+                    best_of=1,
                     vad_filter=True,
+                    condition_on_previous_text=False,
                     initial_prompt="यह हिंदी में बातचीत है।" if language == "hi" else None,
                 )
                 text = " ".join(segment.text.strip() for segment in segments).strip()
             if not text:
                 send_json(self, 422, {"error": "No speech was detected. Try again closer to the microphone."})
                 return
-            send_json(self, 200, {"text": text, "language": language})
+            send_json(self, 200, {"text": text, "language": language or info.language})
         except Exception as error:
             log(f"[local speech] Transcription failed: {error}")
             send_json(self, 502, {"error": "Local transcription failed. Check that the recording is clear and try again."})
@@ -220,6 +296,14 @@ class SpeechHandler(BaseHTTPRequestHandler):
             send_json(self, 400, {"error": "Speech rate must be between 0.75 and 1.25."})
             return
         try:
+            if payload.get("voice") == "Shraddha (local clone)":
+                audio = synthesize_voice_clone(text, language, rate)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(audio)))
+                self.end_headers()
+                self.wfile.write(audio)
+                return
             voice = load_voice(language)
             output = io.BytesIO()
             with wave.open(output, "wb") as wav_file:
@@ -236,7 +320,10 @@ class SpeechHandler(BaseHTTPRequestHandler):
             self.wfile.write(audio)
         except Exception as error:
             log(f"[local speech] Synthesis failed: {error}")
-            send_json(self, 502, {"error": "Local voice synthesis failed. Check the connection and try again."})
+            message = str(error) if payload.get("voice") == "Shraddha (local clone)" else (
+                "Local voice synthesis failed. Check the connection and try again."
+            )
+            send_json(self, 502, {"error": message})
 
 
 if __name__ == "__main__":

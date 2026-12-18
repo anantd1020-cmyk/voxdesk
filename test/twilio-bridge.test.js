@@ -35,6 +35,7 @@ test("Twilio streams bridge phone audio to local speech and back, validating cal
   apiServer.listen(0, "127.0.0.1");
   await once(apiServer, "listening");
   const apiPort = apiServer.address().port;
+  let spokenVoice;
   const bridge = new TwilioPhoneBridge({
     config: {
       TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
@@ -48,7 +49,10 @@ test("Twilio streams bridge phone audio to local speech and back, validating cal
       spokenUtterance = wav;
       return { answer: "I heard you." };
     },
-    synthesize: async () => pcmWav(Int16Array.from({ length: 1600 }, () => 1200), 8000),
+    synthesize: async (_text, _language, voice) => {
+      spokenVoice = voice;
+      return pcmWav(Int16Array.from({ length: 1600 }, () => 1200), 8000);
+    },
     onEnded: async (call) => { endedCall = call.status; }
   });
   const webhook = createTwilioWebhookServer(bridge);
@@ -71,7 +75,7 @@ test("Twilio streams bridge phone audio to local speech and back, validating cal
     await once(socket, "open");
     const call = await bridge.originate({
       number: "+14155550123",
-      agent: { id: "agent-1", name: "Test", language: "en-US", opening: "Hello" },
+      agent: { id: "agent-1", name: "Test", language: "en-US", voice: "Shraddha (local clone)", opening: "Hello" },
       sessionId: "session-1"
     });
     assert.equal(call.status, "dialing");
@@ -94,6 +98,7 @@ test("Twilio streams bridge phone audio to local speech and back, validating cal
     const greetingDeadline = Date.now() + 3000;
     while (outboundAudioPackets < 10 && Date.now() < greetingDeadline) await delay(20);
     assert.ok(outboundAudioPackets >= 10, "greeting audio was sent to Twilio");
+    assert.equal(spokenVoice, "Shraddha (local clone)");
     const payload = Buffer.alloc(160, 0x00).toString("base64");
     for (let frame = 0; frame < 35; frame += 1) {
       socket.send(JSON.stringify({
